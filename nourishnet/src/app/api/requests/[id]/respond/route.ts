@@ -1,19 +1,10 @@
 import { NextResponse } from 'next/server';
-import jwt from 'jsonwebtoken';
 import dbConnect from '@/lib/db';
 import FoodRequest from '@/models/FoodRequest';
 import FoodListing from '@/models/FoodListing';
-
-const verifyToken = (req: Request) => {
-    const authHeader = req.headers.get('Authorization');
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-    const token = authHeader.split(' ')[1];
-    try {
-        return jwt.verify(token, process.env.JWT_SECRET || 'secret') as any;
-    } catch (error) {
-        return null;
-    }
-};
+import { verifyToken } from '@/lib/auth';
+import { dispatchNotification } from '@/lib/notify';
+import { emitGlobal, emitToRequest, emitToUser } from '@/lib/socket';
 
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
     try {
@@ -24,7 +15,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         }
 
         const { id } = await params;
-        const { status } = await req.json(); // ACCEPTED or REJECTED
+        const { status } = await req.json();
 
         if (!['ACCEPTED', 'REJECTED'].includes(status)) {
             return NextResponse.json({ error: 'Invalid status' }, { status: 400 });
@@ -35,7 +26,7 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
             return NextResponse.json({ error: 'Request not found' }, { status: 404 });
         }
 
-        const listing = request.listingId as any; // populated
+        const listing = request.listingId as any;
         if (listing.donorId.toString() !== user.id) {
             return NextResponse.json({ error: 'Not authorized to respond to this request' }, { status: 403 });
         }
@@ -45,10 +36,54 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
         await request.save();
 
         if (status === 'ACCEPTED') {
-            // Update listing status
             await FoodListing.findByIdAndUpdate(listing._id, { status: 'RESERVED' });
-            // Suggestion: Reject other pending requests? For now, keep simple.
+
+            // Cascade reject all other competing PENDING requests on this listing
+            const otherPending = await FoodRequest.find({
+                listingId: listing._id,
+                _id: { $ne: request._id },
+                status: 'PENDING',
+            });
+
+            if (otherPending.length > 0) {
+                await FoodRequest.updateMany(
+                    { listingId: listing._id, _id: { $ne: request._id }, status: 'PENDING' },
+                    { $set: { status: 'REJECTED', updatedAt: new Date() } }
+                );
+
+                for (const other of otherPending) {
+                    await dispatchNotification({
+                        recipientId: other.recipientId,
+                        senderId: user.id,
+                        title: 'Food Item Reserved by Another Recipient',
+                        message: `"${listing.title}" has been reserved for another community member. Browse other nearby donations!`,
+                        type: 'REQUEST_REJECTED',
+                        link: '/listings',
+                    });
+                    emitToUser(other.recipientId.toString(), 'request:updated', {
+                        action: 'REJECTED',
+                        requestId: other._id,
+                    });
+                }
+            }
+
+            emitGlobal('listing:updated', { action: 'RESERVED', listingId: listing._id });
         }
+
+        await dispatchNotification({
+            recipientId: request.recipientId,
+            senderId: user.id,
+            title: status === 'ACCEPTED' ? 'Food Request Accepted!' : 'Food Request Declined',
+            message:
+                status === 'ACCEPTED'
+                    ? `Your request for "${listing.title}" has been accepted! Coordinate pickup via direct chat.`
+                    : `Your request for "${listing.title}" was not approved by the donor.`,
+            type: status === 'ACCEPTED' ? 'REQUEST_ACCEPTED' : 'REQUEST_REJECTED',
+            link: status === 'ACCEPTED' ? `/messages?requestId=${request._id}` : '/dashboard',
+        });
+
+        emitToUser(request.recipientId.toString(), 'request:updated', { action: status, requestId: request._id });
+        emitToRequest(id, 'request:updated', { action: status, requestId: request._id });
 
         return NextResponse.json(request);
     } catch (error: any) {

@@ -14,6 +14,12 @@ export interface IUser extends Document {
     };
     phone?: string;
     isVerified: boolean;
+    avgRating: number;
+    reviewCount: number;
+    bio?: string;
+    organizationName?: string;
+    taxIdOrLicense?: string;
+    avatarUrl?: string;
     createdAt: Date;
 }
 
@@ -31,6 +37,12 @@ const UserSchema: Schema = new Schema({
     },
     phone: { type: String },
     isVerified: { type: Boolean, default: false },
+    avgRating: { type: Number, default: 0, min: 0, max: 5 },
+    reviewCount: { type: Number, default: 0 },
+    bio: { type: String, maxlength: 500 },
+    organizationName: { type: String },
+    taxIdOrLicense: { type: String },
+    avatarUrl: { type: String, default: '' },
     createdAt: { type: Date, default: Date.now }
 });
 

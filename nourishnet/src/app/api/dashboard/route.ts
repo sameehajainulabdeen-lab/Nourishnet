@@ -1,19 +1,10 @@
 import { NextResponse } from 'next/server';
-import jwt from 'jsonwebtoken';
 import dbConnect from '@/lib/db';
 import FoodListing from '@/models/FoodListing';
 import FoodRequest from '@/models/FoodRequest';
-
-const verifyToken = (req: Request) => {
-    const authHeader = req.headers.get('Authorization');
-    if (!authHeader || !authHeader.startsWith('Bearer ')) return null;
-    const token = authHeader.split(' ')[1];
-    try {
-        return jwt.verify(token, process.env.JWT_SECRET || 'secret') as any;
-    } catch (error) {
-        return null;
-    }
-};
+import ReviewRating from '@/models/ReviewRating';
+import { verifyToken } from '@/lib/auth';
+import { parseWeightKg } from '@/lib/ai';
 
 export async function GET(req: Request) {
     try {
@@ -23,26 +14,102 @@ export async function GET(req: Request) {
             return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
         }
 
-        let data = {};
+        // Fetch both reviews written BY caller and reviews received BY caller so UI can display View Review cleanly
+        const relatedReviews = await ReviewRating.find({
+            $or: [{ reviewerId: user.id }, { revieweeId: user.id }],
+        })
+            .populate('reviewerId', 'name role organizationName')
+            .populate('revieweeId', 'name role organizationName')
+            .lean();
 
-        // Check user role from token or DB. The token has role.
-        // If we want to be safe, fetch user from DB. But token is ok for this exercise.
+        const myReviewByReq = new Map<string, any>();
+        const receivedReviewByReq = new Map<string, any>();
 
-        // FETCH DATA
-        if (['INDIVIDUAL', 'BUSINESS', 'NGO'].includes(user.role)) {
-            // Is a potential donor. Also checks if they made any donations.
-            const myListings = await FoodListing.find({ donorId: user.id });
-            const myListingIds = myListings.map(l => l._id);
-            const incomingRequests = await FoodRequest.find({ listingId: { $in: myListingIds } }).populate('recipientId', 'name email').populate('listingId', 'title');
-
-            data = { ...data, myListings, incomingRequests };
+        for (const rev of relatedReviews as any[]) {
+            const reqIdStr = rev.requestId?.toString();
+            if (!reqIdStr) continue;
+            const reviewerIdStr = rev.reviewerId?._id?.toString() || rev.reviewerId?.toString();
+            if (reviewerIdStr === user.id) {
+                myReviewByReq.set(reqIdStr, rev);
+            } else {
+                receivedReviewByReq.set(reqIdStr, rev);
+            }
         }
 
-        // Is a potential recipient (everyone can be)
-        const myRequests = await FoodRequest.find({ recipientId: user.id }).populate('listingId');
-        data = { ...data, myRequests };
+        // Fetch donor data
+        const myListings = await FoodListing.find({ donorId: user.id })
+            .sort({ createdAt: -1 })
+            .lean();
+        const myListingIds = myListings.map((l: any) => l._id);
 
-        return NextResponse.json(data);
+        const rawIncomingRequests = await FoodRequest.find({ listingId: { $in: myListingIds } })
+            .populate('recipientId', 'name email role avgRating reviewCount isVerified organizationName phone')
+            .populate('listingId', 'title category quantity expiryDate status imageUrls pickupWindow')
+            .sort({ createdAt: -1 })
+            .lean();
+
+        const incomingRequests = rawIncomingRequests.map((r: any) => {
+            const idStr = r._id.toString();
+            const myReview = myReviewByReq.get(idStr) || null;
+            const receivedReview = receivedReviewByReq.get(idStr) || null;
+            return {
+                ...r,
+                hasReviewed: Boolean(myReview),
+                myReview,
+                receivedReview,
+            };
+        });
+
+        // Fetch recipient requests
+        const rawMyRequests = await FoodRequest.find({ recipientId: user.id })
+            .populate({
+                path: 'listingId',
+                populate: {
+                    path: 'donorId',
+                    select: 'name email role avgRating reviewCount isVerified organizationName phone',
+                },
+            })
+            .sort({ createdAt: -1 })
+            .lean();
+
+        const myRequests = rawMyRequests.map((r: any) => {
+            const idStr = r._id.toString();
+            const myReview = myReviewByReq.get(idStr) || null;
+            const receivedReview = receivedReviewByReq.get(idStr) || null;
+            return {
+                ...r,
+                hasReviewed: Boolean(myReview),
+                myReview,
+                receivedReview,
+            };
+        });
+
+        // Compute personal environmental impact metrics
+        let rescuedKg = 0;
+        for (const l of myListings) {
+            if (l.status === 'PICKED_UP') {
+                rescuedKg += parseWeightKg(l.quantity, l.estimatedWeightKg);
+            }
+        }
+        for (const r of myRequests) {
+            if (r.status === 'COMPLETED' && r.listingId) {
+                rescuedKg += parseWeightKg(r.listingId.quantity, r.listingId.estimatedWeightKg);
+            }
+        }
+        rescuedKg = Math.round(rescuedKg * 10) / 10;
+
+        return NextResponse.json({
+            myListings,
+            incomingRequests,
+            myRequests,
+            personalImpact: {
+                rescuedKg,
+                mealsProvided: Math.round(rescuedKg * 2.2),
+                carbonOffsetKg: Math.round(rescuedKg * 2.5 * 10) / 10,
+                completedDonations: myListings.filter((l: any) => l.status === 'PICKED_UP').length,
+                completedPickups: myRequests.filter((r: any) => r.status === 'COMPLETED').length,
+            },
+        });
     } catch (error: any) {
         return NextResponse.json({ error: error.message || 'Server error' }, { status: 500 });
     }
